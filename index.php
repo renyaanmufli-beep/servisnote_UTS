@@ -31,6 +31,16 @@ const AMBANG_KM = 500;
 const VEHICLE_NAME = 'Honda Beat 2020';
 const ODOMETER_CONTOH = 27300;
 
+/* ---------------------------------------------------------------------
+   ATURAN BATAS BIAYA (diuji dengan Analisis Nilai Batas / BVA)
+   Biaya per catatan servis MAKSIMAL Rp 50.000.000.
+   - Biaya = 50.000.000 diterima.
+   - Biaya = 50.000.001 ditolak dengan pesan galat.
+   Nilai dibaca dari angka bulat setelah biaya dibersihkan menjadi digit saja.
+   --------------------------------------------------------------------- */
+const BIAYA_MAKS = 50000000;
+const PESAN_BIAYA_MAKS = 'Biaya maksimal Rp 50.000.000 per catatan servis.';
+
 /* Urutan tampil status pada panel perhatian */
 const URUTAN_STATUS = ['terlambat' => 0, 'segera' => 1, 'belum' => 2, 'aman' => 3];
 
@@ -288,14 +298,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'Catatan terlalu panjang (maksimal 500 karakter).';
         }
 
+        // Aturan batas biaya: hanya digit yang dihitung; kosong dianggap 0.
+        $digitBiaya = preg_replace('/\D+/', '', $aturan['biaya']);
+        $digitBiaya = ltrim((string) $digitBiaya, '0');
+        $digitMaks  = (string) BIAYA_MAKS;
+        // Cek panjang digit dulu supaya angka sangat besar tidak overflow saat diubah ke int.
+        if (strlen($digitBiaya) > strlen($digitMaks)) {
+            $errors[] = PESAN_BIAYA_MAKS;
+            $biaya = 0;
+        } else {
+            $biaya = $digitBiaya === '' ? 0 : (int) $digitBiaya;
+            if ($biaya > BIAYA_MAKS) {
+                $errors[] = PESAN_BIAYA_MAKS;
+            }
+        }
+
         if ($errors) {
             $_SESSION['errors'] = $errors;
             $_SESSION['old']    = $aturan; // kembalikan isian agar pengguna tidak mengetik ulang
             redirect_self();
         }
-
-        // Biaya hanya diambil digitnya.
-        $biaya = (int) preg_replace('/\D+/', '', $aturan['biaya']);
 
         $id = (int) $_SESSION['next_id'];
         $_SESSION['next_id'] = $id + 1;
@@ -427,6 +449,110 @@ usort($riwayat, static function (array $a, array $b): int {
 
 $totalCatatan = count($riwayat);
 $totalBiaya   = array_sum(array_map(static fn(array $r): int => (int) $r['biaya'], $riwayat));
+
+/* ---------------------------------------------------------------------
+   FITUR 2: CARI & FILTER RIWAYAT (hanya memengaruhi tabel riwayat)
+   Sumber data filter adalah $riwayat (semua catatan). Panel status
+   jatuh tempo dihitung dari $records dan tidak terpengaruh filter.
+   --------------------------------------------------------------------- */
+$filter = [
+    'q'      => isset($_GET['q']) && is_string($_GET['q']) ? trim($_GET['q']) : '',
+    'jenis'  => isset($_GET['jenis']) && is_string($_GET['jenis']) ? trim($_GET['jenis']) : '',
+    'dari'   => isset($_GET['dari']) && is_string($_GET['dari']) ? trim($_GET['dari']) : '',
+    'sampai' => isset($_GET['sampai']) && is_string($_GET['sampai']) ? trim($_GET['sampai']) : '',
+];
+$filterGalat = [];
+
+// Validasi tanggal filter: harus format Y-m-d yang valid.
+$cekTanggalFilter = static function (string $nilai): bool {
+    if ($nilai === '') {
+        return true; // kosong = tidak dipakai
+    }
+    $t = DateTimeImmutable::createFromFormat('!Y-m-d', $nilai);
+    return $t !== false && $t->format('Y-m-d') === $nilai;
+};
+if (!$cekTanggalFilter($filter['dari'])) {
+    $filterGalat[] = 'Tanggal "dari" tidak valid. Gunakan format tanggal yang benar (contoh: 2026-08-26).';
+}
+if (!$cekTanggalFilter($filter['sampai'])) {
+    $filterGalat[] = 'Tanggal "sampai" tidak valid. Gunakan format tanggal yang benar (contoh: 2026-08-26).';
+}
+if (!$filterGalat && $filter['dari'] !== '' && $filter['sampai'] !== '' && $filter['dari'] > $filter['sampai']) {
+    $filterGalat[] = 'Rentang tanggal tidak valid: tanggal "dari" tidak boleh lebih besar dari tanggal "sampai". Filter tidak diterapkan.';
+}
+if ($filter['jenis'] !== '' && !isset(SERVICE_TYPES[$filter['jenis']])) {
+    $filterGalat[] = 'Jenis servis pada filter tidak dikenali.';
+}
+
+$riwayatTampil = $riwayat;
+$filterAktif = $filter['q'] !== '' || $filter['jenis'] !== '' || $filter['dari'] !== '' || $filter['sampai'] !== '';
+if (!$filterGalat && $filterAktif) {
+    $riwayatTampil = array_values(array_filter($riwayat, static function (array $rec) use ($filter): bool {
+        // Kata kunci: cari di bengkel dan catatan, tidak peka huruf besar/kecil.
+        if ($filter['q'] !== '') {
+            $cocokBengkel = stripos((string) $rec['bengkel'], $filter['q']) !== false;
+            $cocokCatatan = stripos((string) $rec['catatan'], $filter['q']) !== false;
+            if (!$cocokBengkel && !$cocokCatatan) {
+                return false;
+            }
+        }
+        if ($filter['jenis'] !== '' && $rec['jenis'] !== $filter['jenis']) {
+            return false;
+        }
+        // Tanggal berformat Y-m-d sehingga bisa dibandingkan langsung sebagai teks.
+        if ($filter['dari'] !== '' && $rec['tanggal'] < $filter['dari']) {
+            return false;
+        }
+        if ($filter['sampai'] !== '' && $rec['tanggal'] > $filter['sampai']) {
+            return false;
+        }
+        return true;
+    }));
+}
+// Jika ada galat validasi filter, filter tidak diterapkan (tampil penuh).
+if ($filterGalat) {
+    $riwayatTampil = $riwayat;
+}
+$jumlahTampil = count($riwayatTampil);
+
+/* ---------------------------------------------------------------------
+   FITUR 3: RINGKASAN BIAYA
+   Selalu membaca SEMUA catatan ($records), bukan hasil filter.
+   - total keseluruhan
+   - total & jumlah catatan per jenis servis
+   - total per bulan: ambil 6 bulan terakhir yang punya catatan
+   --------------------------------------------------------------------- */
+$ringkasanKosong = count($records) === 0;
+$ringkasanPerJenis = [];
+foreach (SERVICE_TYPES as $namaJenis => $info) {
+    $ringkasanPerJenis[$namaJenis] = ['total' => 0, 'jumlah' => 0];
+}
+$ringkasanPerBulan = [];
+$totalBiayaSemua = 0;
+foreach ($records as $rec) {
+    $b = (int) $rec['biaya'];
+    $totalBiayaSemua += $b;
+    // Jenis yang tidak dikenal (jika ada) tetap dihitung ke total keseluruhan.
+    if (!isset($ringkasanPerJenis[$rec['jenis']])) {
+        $ringkasanPerJenis[$rec['jenis']] = ['total' => 0, 'jumlah' => 0];
+    }
+    $ringkasanPerJenis[$rec['jenis']]['total'] += $b;
+    $ringkasanPerJenis[$rec['jenis']]['jumlah']++;
+
+    // Kunci bulan Y-m (contoh 2026-08) agar mudah diurutkan.
+    $bulan = substr((string) $rec['tanggal'], 0, 7);
+    if (!isset($ringkasanPerBulan[$bulan])) {
+        $ringkasanPerBulan[$bulan] = 0;
+    }
+    $ringkasanPerBulan[$bulan] += $b;
+}
+// Urutkan bulan terbaru di atas, lalu ambil 6 bulan terakhir yang punya catatan.
+krsort($ringkasanPerBulan);
+$ringkasanPerBulan = array_slice($ringkasanPerBulan, 0, 6, true);
+$namaBulanId = [
+    1 => 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+    'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
+];
 
 $jumlahStatus = ['terlambat' => 0, 'segera' => 0, 'belum' => 0, 'aman' => 0];
 foreach ($statusList as $s) {
@@ -718,6 +844,26 @@ $form = [
 
     .kosong { text-align: center; color: var(--muted); padding: 28px 12px; }
 
+    /* ---------- Filter & ringkasan biaya ---------- */
+    .filter-form { margin-top: 6px; }
+    a.btn { text-decoration: none; display: inline-block; }
+    .ringkasan-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 16px;
+        margin-top: 14px;
+    }
+    .ringkasan-box {
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 14px 16px;
+    }
+    .ringkasan-box h3 { margin-bottom: 8px; }
+    .ringkasan-box table { min-width: 0; font-size: .88rem; }
+    .ringkasan-box th, .ringkasan-box td { padding: 6px 8px; }
+    .ringkasan-total { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
+    tr.jumlah-row td { font-weight: 700; border-top: 2px solid var(--border); }
+
     .footer { text-align: center; color: var(--muted); font-size: .82rem; margin-top: 24px; }
 
     @media (max-width: 640px) {
@@ -899,10 +1045,56 @@ $form = [
         <h2 id="judul-riwayat">Riwayat servis</h2>
         <p class="small muted">Catatan terbaru ditampilkan paling atas.</p>
 
-        <div class="ringkasan">
-            <span>Total catatan: <strong><?= $totalCatatan ?></strong></span>
-            <span>Total biaya: <strong><?= e(rupiah($totalBiaya)) ?></strong></span>
-        </div>
+        <form method="get" class="filter-form" aria-label="Cari dan filter riwayat servis">
+            <div class="form-grid">
+                <div class="field">
+                    <label for="filter-q">Kata kunci (bengkel atau catatan)</label>
+                    <input type="text" id="filter-q" name="q" value="<?= e($filter['q']) ?>"
+                           placeholder="contoh: oli atau Jaya">
+                </div>
+                <div class="field">
+                    <label for="filter-jenis">Jenis servis</label>
+                    <select id="filter-jenis" name="jenis">
+                        <option value="">Semua jenis</option>
+                        <?php foreach (SERVICE_TYPES as $namaJenis => $info): ?>
+                            <option value="<?= e($namaJenis) ?>" <?= $filter['jenis'] === $namaJenis ? 'selected' : '' ?>>
+                                <?= e($namaJenis) ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="filter-dari">Tanggal dari</label>
+                    <input type="date" id="filter-dari" name="dari" value="<?= e($filter['dari']) ?>">
+                </div>
+                <div class="field">
+                    <label for="filter-sampai">Tanggal sampai</label>
+                    <input type="date" id="filter-sampai" name="sampai" value="<?= e($filter['sampai']) ?>">
+                </div>
+            </div>
+            <div class="form-actions">
+                <button type="submit" class="btn">Terapkan filter</button>
+                <a href="<?= e(basename((string) ($_SERVER['SCRIPT_NAME'] ?? 'index.php'))) ?>#judul-riwayat" class="btn btn-ghost">Reset filter</a>
+            </div>
+        </form>
+
+        <?php if ($filterGalat): ?>
+            <div class="alert alert-galat" role="alert" style="margin-top:14px;">
+                <strong>Filter tidak diterapkan:</strong>
+                <ul>
+                    <?php foreach ($filterGalat as $pesan): ?>
+                        <li><?= e($pesan) ?></li>
+                    <?php endforeach; ?>
+                </ul>
+            </div>
+        <?php endif; ?>
+
+        <p class="small muted" style="margin-top:14px;">
+            Menampilkan <strong><?= $jumlahTampil ?></strong> dari <strong><?= $totalCatatan ?></strong> catatan.
+            <?php if ($filterAktif && !$filterGalat): ?>
+                <span>&middot; Filter aktif.</span>
+            <?php endif; ?>
+        </p>
 
         <div class="table-wrap">
             <table>
@@ -918,16 +1110,20 @@ $form = [
                     </tr>
                 </thead>
                 <tbody>
-                    <?php if (!$riwayat): ?>
+                    <?php if (!$riwayatTampil): ?>
                         <tr>
                             <td colspan="7" class="kosong">
-                                Belum ada catatan servis. Tambahkan lewat formulir di atas atau tekan
-                                &ldquo;Kembalikan ke data contoh&rdquo;.
+                                <?php if ($totalCatatan > 0 && $filterAktif && !$filterGalat): ?>
+                                    Tidak ada catatan yang cocok dengan filter.
+                                <?php else: ?>
+                                    Belum ada catatan servis. Tambahkan lewat formulir di atas atau tekan
+                                    &ldquo;Kembalikan ke data contoh&rdquo;.
+                                <?php endif; ?>
                             </td>
                         </tr>
                     <?php endif; ?>
 
-                    <?php foreach ($riwayat as $rec): ?>
+                    <?php foreach ($riwayatTampil as $rec): ?>
                         <tr>
                             <td class="num"><?= e(tanggal_id((string) $rec['tanggal'])) ?></td>
                             <td><?= e((string) $rec['jenis']) ?></td>
@@ -950,6 +1146,84 @@ $form = [
                 </tbody>
             </table>
         </div>
+    </section>
+
+    <!-- ============ Ringkasan biaya ============ -->
+    <section class="card" aria-labelledby="judul-ringkasan">
+        <h2 id="judul-ringkasan">Ringkasan biaya</h2>
+        <p class="small muted">Dihitung dari semua catatan servis, tidak terpengaruh filter riwayat.</p>
+
+        <?php if ($ringkasanKosong): ?>
+            <p class="kosong">
+                Belum ada catatan servis, jadi belum ada biaya yang bisa diringkas.
+                Tambahkan catatan lewat formulir di atas untuk melihat ringkasannya di sini.
+            </p>
+        <?php else: ?>
+            <div class="ringkasan-box" style="margin-top:14px;">
+                <p class="eyebrow">Total biaya keseluruhan</p>
+                <p class="ringkasan-total"><?= e(rupiah($totalBiayaSemua)) ?></p>
+                <p class="small muted">Dari <?= count($records) ?> catatan servis.</p>
+            </div>
+
+            <div class="ringkasan-grid">
+                <div class="ringkasan-box">
+                    <h3>Total per jenis servis</h3>
+                    <div class="table-wrap" style="margin-top:8px;">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th scope="col">Jenis servis</th>
+                                    <th scope="col">Jumlah catatan</th>
+                                    <th scope="col">Total biaya</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($ringkasanPerJenis as $namaJenis => $baris): ?>
+                                    <tr>
+                                        <td><?= e((string) $namaJenis) ?></td>
+                                        <td class="num"><?= (int) $baris['jumlah'] ?></td>
+                                        <td class="num"><?= e(rupiah((int) $baris['total'])) ?></td>
+                                    </tr>
+                                <?php endforeach; ?>
+                                <tr class="jumlah-row">
+                                    <td>Total</td>
+                                    <td class="num"><?= (int) array_sum(array_column($ringkasanPerJenis, 'jumlah')) ?></td>
+                                    <td class="num"><?= e(rupiah($totalBiayaSemua)) ?></td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="ringkasan-box">
+                    <h3>Total biaya per bulan</h3>
+                    <p class="small muted">Menampilkan maksimal 6 bulan terakhir yang punya catatan.</p>
+                    <div class="table-wrap" style="margin-top:8px;">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th scope="col">Bulan</th>
+                                    <th scope="col">Total biaya</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($ringkasanPerBulan as $ym => $jumlahBiaya): ?>
+                                    <?php
+                                    $th = (int) substr((string) $ym, 0, 4);
+                                    $bl = (int) substr((string) $ym, 5, 2);
+                                    $labelBulan = ($namaBulanId[$bl] ?? (string) $bl) . ' ' . $th;
+                                    ?>
+                                    <tr>
+                                        <td><?= e($labelBulan) ?></td>
+                                        <td class="num"><?= e(rupiah((int) $jumlahBiaya)) ?></td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        <?php endif; ?>
     </section>
 
     <p class="footer">
